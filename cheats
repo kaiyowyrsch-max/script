@@ -1,0 +1,554 @@
+--[[ 
+  KAIYO Full Pack v6
+  + NoClip (an/aus)
+  + Triggerbot (auto shoot auf Target)
+  + Team-Farben RGB-Slider (custom)
+  Rest: ESP (Name/Health/Teamfarben), Fly (smooth), Aimbot/SoftAim, SilentAim, FOV, Prediction,
+        Auto-Refresh, Auto-Save/Load (DataStore), UI (Tabs)
+
+  Hotkeys: RightShift = ESP, F4 = UI
+]]--
+
+-- Services
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RS = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Teams = game:GetService("Teams")
+
+local LP = Players.LocalPlayer
+
+-- ===== Settings =====
+local S = {
+  -- Visuals
+  ShowLocalPlayer = false,
+  UseDisplayName = true,
+  NameTextColor = Color3.fromRGB(255,0,0),
+  NameStrokeTransparency = 0,
+  NameStudsOffsetY = 2,
+  NameTextSize = 24,
+  NameMaxDistance = 4000,
+  ShowHealthBar = true,
+  HealthBarScale = 1.0,
+  AutoRefreshSeconds = 5,
+
+  -- ESP/Team
+  TeamCheck = true,
+  EnemyColor = Color3.fromRGB(255,60,60),
+  AllyColor  = Color3.fromRGB(70,140,255),
+  HighlightFillTransparency = 0.7,
+  HighlightOutlineTransparency = 0.2,
+
+  -- Movement
+  FlyEnabled = false,
+  FlySpeed = 80,
+  FlyAccel = 12,
+  FlyFriction = 8,
+  NoClipEnabled = false,
+
+  -- Aim
+  AimEnabled = false,
+  SoftAim = true,
+  SilentAim = true,
+  AimPartName = "Head", -- "Head" / "UpperTorso"
+  FOV_Radius = 180,     -- px
+  AimSmooth = 0.18,     -- 0..1
+  AimMaxDistance = 300, -- studs
+  ProjectileSpeed = 250, -- studs/s
+
+  -- Triggerbot
+  TriggerbotEnabled = false,
+  TriggerDelay = 0.02, -- sek
+}
+
+local espEnabled, guiVisible = true, true
+
+-- ===== Persist (Auto Save/Load) =====
+local RF = ReplicatedStorage:WaitForChild("KAIYO_Settings")
+local function deepMerge(dst, src)
+  for k,v in pairs(src) do
+    if typeof(v)=="table" and typeof(dst[k])=="table" then deepMerge(dst[k],v) else dst[k]=v end
+  end
+end
+local function loadSettings()
+  local ok, data = pcall(function() return RF:InvokeServer("Get") end)
+  if ok and typeof(data)=="table" then deepMerge(S, data) end
+end
+local saveQueued=false
+local function saveSettings() saveQueued=false; pcall(function() RF:InvokeServer("Set", S) end) end
+local function queueSave() if saveQueued then return end; saveQueued=true; task.delay(1.2,function() if saveQueued then saveSettings() end end) end
+loadSettings()
+
+-- ===== Utils =====
+local function getCharHum(player)
+  local c = player.Character
+  if not c then return end
+  return c, c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart")
+end
+
+local function relationToLocal(p)
+  if not S.TeamCheck then return "enemy" end
+  local lt, pt = LP.Team, p.Team
+  if not lt or not pt or p.Neutral or LP.Neutral then return "enemy" end
+  return (lt==pt) and "ally" or "enemy"
+end
+
+local function healthColor(p)
+  p = math.clamp(p,0,1)
+  local r,g = (p>0.5) and ((1-p)*2) or 1, (p>0.5) and 1 or p*2
+  return Color3.new(r,g,0)
+end
+
+-- ===== ESP =====
+local function ensureHighlight(char, owner)
+  local hl = char:FindFirstChild("ESP_HL")
+  if not hl then
+    hl = Instance.new("Highlight")
+    hl.Name="ESP_HL"; hl.Adornee=char; hl.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Parent = char
+  end
+  local rel = relationToLocal(owner)
+  local color = (rel=="ally") and S.AllyColor or S.EnemyColor
+  hl.FillColor, hl.OutlineColor = color, color
+  hl.FillTransparency = S.HighlightFillTransparency
+  hl.OutlineTransparency = S.HighlightOutlineTransparency
+  hl.Enabled = espEnabled
+  return hl
+end
+
+local function hbSize() return math.floor(140*S.HealthBarScale), math.floor(18*S.HealthBarScale) end
+
+local function ensureHealthBB(head, hum)
+  local bb = head:FindFirstChild("ESP_HealthBB")
+  if not bb then
+    bb = Instance.new("BillboardGui")
+    bb.Name="ESP_HealthBB"; bb.AlwaysOnTop=true; bb.ResetOnSpawn=false; bb.Adornee=head; bb.Parent=head
+    local back=Instance.new("Frame"); back.Name="Back"; back.Size=UDim2.new(1,0,1,0); back.BackgroundColor3=Color3.fromRGB(20,20,24); back.BorderSizePixel=0; back.Parent=bb
+    Instance.new("UICorner", back).CornerRadius = UDim.new(0,6)
+    local fill=Instance.new("Frame"); fill.Name="Fill"; fill.Size=UDim2.new(1,0,1,0); fill.BackgroundColor3=Color3.fromRGB(0,255,0); fill.BorderSizePixel=0; fill.Parent=back
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(0,6)
+  end
+  local w,h = hbSize()
+  bb.Size = UDim2.new(0,w,0,h)
+  bb.StudsOffset = Vector3.new(0, S.NameStudsOffsetY + 0.7, 0)
+  bb.MaxDistance = S.NameMaxDistance
+  bb.Enabled = espEnabled and S.ShowHealthBar
+
+  local fill = bb.Back.Fill
+  if hum then
+    local function upd()
+      local t = math.max(0, hum.Health) / math.max(1, hum.MaxHealth)
+      fill.Size = UDim2.new(t,0,1,0)
+      fill.BackgroundColor3 = healthColor(t)
+    end
+    upd()
+    if not hum:FindFirstChild("ESP_HealthConn") then
+      Instance.new("BoolValue", hum).Name = "ESP_HealthConn"
+      hum.HealthChanged:Connect(upd)
+      hum:GetPropertyChangedSignal("MaxHealth"):Connect(upd)
+    end
+  end
+  return bb
+end
+
+local function ensureNameBB(head, player)
+  local bb = head:FindFirstChild("ESP_NameBB")
+  if not bb then
+    bb = Instance.new("BillboardGui")
+    bb.Name="ESP_NameBB"; bb.AlwaysOnTop=true; bb.Adornee=head; bb.ResetOnSpawn=false; bb.Parent=head
+    bb.Size=UDim2.new(0,220,0,50)
+    local lbl=Instance.new("TextLabel"); lbl.Name="Text"; lbl.BackgroundTransparency=1; lbl.Size=UDim2.new(1,0,1,0)
+    lbl.Font=Enum.Font.GothamBold; lbl.Parent=bb
+  end
+  bb.StudsOffset = Vector3.new(0, S.NameStudsOffsetY + 2, 0)
+  bb.MaxDistance = S.NameMaxDistance
+  local txt = S.UseDisplayName and player.DisplayName or player.Name
+  if S.UseDisplayName and player.DisplayName ~= player.Name then txt = string.format("%s (@%s)", player.DisplayName, player.Name) end
+  bb.Text.Text = txt
+  bb.Text.TextSize = S.NameTextSize
+  bb.Text.TextColor3 = S.NameTextColor
+  bb.Text.TextStrokeTransparency = S.NameStrokeTransparency
+  bb.Text.Visible = espEnabled
+  return bb
+end
+
+local function applyESP(char, owner)
+  if (not S.ShowLocalPlayer and owner == LP) then return end
+  ensureHighlight(char, owner)
+  local head = char:FindFirstChild("Head")
+  local hum = char:FindFirstChildOfClass("Humanoid")
+  if head then
+    ensureNameBB(head, owner)
+    if hum then ensureHealthBB(head, hum) end
+  end
+end
+
+local function refreshESP()
+  for _,p in ipairs(Players:GetPlayers()) do
+    if p.Character then applyESP(p.Character, p) end
+  end
+end
+
+for _,p in ipairs(Players:GetPlayers()) do
+  if p.Character then applyESP(p.Character, p) end
+  p.CharacterAdded:Connect(function(c) task.wait(0.5); applyESP(c,p) end)
+end
+Players.PlayerAdded:Connect(function(p)
+  p.CharacterAdded:Connect(function(c) task.wait(0.5); applyESP(c,p) end)
+end)
+
+task.spawn(function()
+  while task.wait(S.AutoRefreshSeconds) do refreshESP() end
+end)
+
+-- ===== Better Fly =====
+local fly = { enabled=false, vel=Vector3.zero, att=nil, vf=nil, ao=nil }
+local function getHRP()
+  local c=LP.Character; if not c then return end
+  return c:FindFirstChild("HumanoidRootPart"), c:FindFirstChildOfClass("Humanoid")
+end
+local move = Vector3.zero
+UIS.InputBegan:Connect(function(i,gp)
+  if gp then return end
+  if i.KeyCode==Enum.KeyCode.W then move=Vector3.new(move.X,move.Y,1)
+  elseif i.KeyCode==Enum.KeyCode.S then move=Vector3.new(move.X,move.Y,-1)
+  elseif i.KeyCode==Enum.KeyCode.A then move=Vector3.new(-1,move.Y,move.Z)
+  elseif i.KeyCode==Enum.KeyCode.D then move=Vector3.new(1,move.Y,move.Z)
+  elseif i.KeyCode==Enum.KeyCode.Space then move=Vector3.new(move.X,1,move.Z)
+  elseif i.KeyCode==Enum.KeyCode.LeftControl then move=Vector3.new(move.X,-1,move.Z)
+  elseif i.KeyCode==Enum.KeyCode.RightShift then espEnabled = not espEnabled; refreshESP()
+  end
+end)
+UIS.InputEnded:Connect(function(i)
+  if i.KeyCode==Enum.KeyCode.W or i.KeyCode==Enum.KeyCode.S then move=Vector3.new(move.X,move.Y,0)
+  elseif i.KeyCode==Enum.KeyCode.A or i.KeyCode==Enum.KeyCode.D then move=Vector3.new(0,move.Y,move.Z)
+  elseif i.KeyCode==Enum.KeyCode.Space or i.KeyCode==Enum.KeyCode.LeftControl then move=Vector3.new(move.X,0,move.Z)
+  end
+end)
+
+local function setFly(on)
+  if fly.enabled==on then return end
+  fly.enabled = on; S.FlyEnabled = on; queueSave()
+  local hrp, hum = getHRP(); if not hrp or not hum then return end
+  if on then
+    hum.PlatformStand = true
+    fly.att = Instance.new("Attachment", hrp)
+    fly.vf = Instance.new("VectorForce"); fly.vf.Attachment0=fly.att; fly.vf.RelativeTo=Enum.ActuatorRelativeTo.World; fly.vf.Parent=hrp
+    fly.ao = Instance.new("AlignOrientation"); fly.ao.Attachment0=fly.att; fly.ao.Mode=Enum.OrientationAlignmentMode.OneAttachment; fly.ao.Parent=hrp
+    local last = tick()
+    RS:BindToRenderStep("KAIYO_FLY", Enum.RenderPriority.Character.Value+2, function()
+      if not fly.enabled then return end
+      local now=tick(); local dt=math.clamp(now-last,0,0.05); last=now
+      local cam = workspace.CurrentCamera
+      local dir = (cam.CFrame.LookVector*move.Z + cam.CFrame.RightVector*move.X + Vector3.new(0,move.Y,0))
+      if dir.Magnitude>1 then dir=dir.Unit end
+      local target = dir * S.FlySpeed
+      fly.vel = fly.vel:Lerp(target, math.clamp(S.FlyAccel*dt,0,1))
+      fly.vel = fly.vel * (1 - math.clamp(S.FlyFriction*dt,0,0.25))
+      fly.vf.Force = fly.vel * hrp.AssemblyMass
+      fly.ao.CFrame = cam.CFrame
+    end)
+  else
+    RS:UnbindFromRenderStep("KAIYO_FLY")
+    if fly.ao then fly.ao:Destroy() end
+    if fly.vf then fly.vf:Destroy() end
+    if fly.att then fly.att:Destroy() end
+    fly.vel = Vector3.zero
+    if hum then hum.PlatformStand=false end
+  end
+end
+
+-- ===== NoClip =====
+local noclipConn
+local function setNoClip(on)
+  if S.NoClipEnabled == on then return end
+  S.NoClipEnabled = on; queueSave()
+  if on then
+    noclipConn = RS.Stepped:Connect(function()
+      local c = LP.Character
+      if not c then return end
+      for _,v in ipairs(c:GetDescendants()) do
+        if v:IsA("BasePart") and v.CanCollide then v.CanCollide = false end
+      end
+    end)
+  else
+    if noclipConn then noclipConn:Disconnect() end
+    local c = LP.Character
+    if c then
+      for _,v in ipairs(c:GetDescendants()) do
+        if v:IsA("BasePart") then v.CanCollide = true end
+      end
+    end
+  end
+end
+
+-- ===== Aimbot / SilentAim / Triggerbot =====
+local function screenPoint(part)
+  local cam = workspace.CurrentCamera
+  local pos,on = cam:WorldToViewportPoint(part.Position)
+  return Vector2.new(pos.X,pos.Y), on, (cam.CFrame.Position - part.Position).Magnitude
+end
+
+local function getTargetPart(plr)
+  local c,hum,hrp = getCharHum(plr)
+  if not c or not hum or hum.Health <= 0 then return end
+  return c:FindFirstChild(S.AimPartName) or c:FindFirstChild("Head") or hrp
+end
+
+-- FOV GUI
+local function makeFOVGui()
+  local pg = LP:WaitForChild("PlayerGui")
+  local gui = Instance.new("ScreenGui"); gui.Name="KAIYO_FOV"; gui.ResetOnSpawn=false; gui.Parent=pg
+  local circle = Instance.new("Frame"); circle.Name="Circle"; circle.AnchorPoint=Vector2.new(0.5,0.5)
+  circle.Position=UDim2.new(0,0,0,0); circle.Size=UDim2.new(0,S.FOV_Radius*2,0,S.FOV_Radius*2)
+  circle.BackgroundTransparency=1; circle.Parent=gui
+  local stroke=Instance.new("UIStroke"); stroke.Thickness=2; stroke.Color=Color3.fromRGB(190,140,255); stroke.Parent=circle
+  local corner=Instance.new("UICorner"); corner.CornerRadius=UDim.new(1,0); corner.Parent=circle
+  UIS.InputChanged:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseMovement then
+      circle.Position = UDim2.fromOffset(i.Position.X, i.Position.Y)
+    end
+  end)
+  return gui, circle
+end
+local FOVGui, FOVCircle = makeFOVGui()
+local function updateFOVSize() if FOVCircle then FOVCircle.Size=UDim2.new(0,S.FOV_Radius*2,0,S.FOV_Radius*2) end end
+
+local function isEnemyForAim(p) return relationToLocal(p) == "enemy" end
+
+local function predictedPos(part)
+  local v = part.AssemblyLinearVelocity or Vector3.zero
+  local origin = workspace.CurrentCamera.CFrame.Position
+  local dist = (part.Position - origin).Magnitude
+  local t = dist / math.max(1, S.ProjectileSpeed)
+  return part.Position + v * t
+end
+
+local function getAimTarget()
+  if not S.AimEnabled then return nil end
+  local mouse = UIS:GetMouseLocation()
+  local best, bestD = nil, math.huge
+  for _,p in ipairs(Players:GetPlayers()) do
+    if p ~= LP and isEnemyForAim(p) then
+      local part = getTargetPart(p)
+      if part then
+        local pos2d, _, dist = screenPoint(part)
+        if dist <= S.AimMaxDistance then
+          local d = (Vector2.new(mouse.X,mouse.Y) - pos2d).Magnitude
+          if d <= S.FOV_Radius and d < bestD then best, bestD = part, d end
+        end
+      end
+    end
+  end
+  return best
+end
+
+-- Kamera Aim
+RS.RenderStepped:Connect(function()
+  if not S.AimEnabled then return end
+  local tgt = getAimTarget()
+  if tgt then
+    local cam = workspace.CurrentCamera
+    local aimAt = predictedPos(tgt)
+    local goal = CFrame.new(cam.CFrame.Position, aimAt)
+    if S.SoftAim then cam.CFrame = cam.CFrame:Lerp(goal, math.clamp(S.AimSmooth,0.02,0.98))
+    else cam.CFrame = goal end
+  end
+end)
+
+-- Silent Aim API
+_G.KAIYO_GetSilentAim = function()
+  if not (S.SilentAim and S.AimEnabled) then return nil end
+  local tgt = getAimTarget(); if not tgt then return nil end
+  return CFrame.new(predictedPos(tgt))
+end
+
+-- Triggerbot (auto schiessen)
+local lastTrigger = 0
+local function getEquippedTool()
+  local c = LP.Character
+  if not c then return nil end
+  for _,t in ipairs(c:GetChildren()) do
+    if t:IsA("Tool") then return t end
+  end
+  return nil
+end
+
+_G.KAIYO_OnTrigger -- optional: du kannst hier im Game eine Funktion setzen
+
+RS.RenderStepped:Connect(function()
+  if not S.TriggerbotEnabled or not S.AimEnabled then return end
+  local tgt = getAimTarget()
+  if not tgt then return end
+  local now = tick()
+  if now - lastTrigger < S.TriggerDelay then return end
+  lastTrigger = now
+
+  -- 1) Wenn du eigene Hook hast:
+  if typeof(_G.KAIYO_OnTrigger) == "function" then
+    pcall(_G.KAIYO_OnTrigger, tgt)
+    return
+  end
+
+  -- 2) Generisch: aktuelles Tool "Activate()"
+  local tool = getEquippedTool()
+  if tool and tool.Activate then
+    pcall(function() tool:Activate() end)
+  end
+end)
+
+-- ===== UI =====
+local function buildUI()
+  local pg = LP:WaitForChild("PlayerGui")
+  local ui = Instance.new("ScreenGui"); ui.Name="ESP_UI"; ui.ResetOnSpawn=false; ui.Enabled=guiVisible; ui.IgnoreGuiInset=true; ui.Parent=pg
+
+  local panel = Instance.new("Frame"); panel.Size=UDim2.new(0,420,0,610); panel.Position=UDim2.new(0,24,0,24)
+  panel.BackgroundColor3=Color3.fromRGB(24,20,36); panel.BorderSizePixel=0; panel.Parent=ui
+  Instance.new("UICorner", panel).CornerRadius = UDim.new(0,18)
+  local ps=Instance.new("UIStroke"); ps.Color=Color3.fromRGB(120,90,200); ps.Transparency=0.25; ps.Thickness=1.5; ps.Parent=panel
+  local pad=Instance.new("UIPadding"); pad.PaddingTop=UDim.new(0,14); pad.PaddingLeft=UDim.new(0,16); pad.PaddingRight=UDim.new(0,16); pad.Parent=panel
+
+  local title=Instance.new("TextLabel"); title.BackgroundTransparency=1; title.Text="KAIYO Controls"; title.Font=Enum.Font.GothamBold; title.TextSize=20
+  title.TextColor3=Color3.fromRGB(230,220,255); title.Size=UDim2.new(1,0,0,26); title.Parent=panel
+
+  -- draggable
+  local drag = Instance.new("TextButton"); drag.Text=""; drag.AutoButtonColor=false; drag.BackgroundTransparency=1; drag.Size=UDim2.new(1,0,0,30); drag.Parent=panel
+  do
+    local dragging=false; local startPos; local startMouse
+    drag.InputBegan:Connect(function(i)
+      if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
+        dragging=true; startPos=panel.Position; startMouse=i.Position
+      end
+    end)
+    drag.InputEnded:Connect(function(i)
+      if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then dragging=false end
+    end)
+    UIS.InputChanged:Connect(function(i)
+      if dragging and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then
+        local d = i.Position - startMouse
+        panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+      end
+    end)
+  end
+
+  -- tabs
+  local tabs = Instance.new("Frame"); tabs.BackgroundTransparency=1; tabs.Size=UDim2.new(1,0,0,30); tabs.Position=UDim2.new(0,0,0,36); tabs.Parent=panel
+  local function makeTab(txt, x)
+    local b=Instance.new("TextButton"); b.Text=txt; b.BackgroundTransparency=1; b.Size=UDim2.new(0,120,1,0); b.Position=UDim2.new(0,x,0,0)
+    b.Font=Enum.Font.GothamBold; b.TextColor3=Color3.fromRGB(200,190,240); b.Parent=tabs; return b
+  end
+  local tabV = makeTab("Visuals", 0)
+  local tabA = makeTab("Aim", 130)
+  local tabS = makeTab("Settings", 260)
+
+  local function makePage()
+    local p=Instance.new("Frame"); p.BackgroundTransparency=1; p.Size=UDim2.new(1,0,1,-76); p.Position=UDim2.new(0,0,0,76); p.Parent=panel; return p
+  end
+  local pageV, pageA, pageS = makePage(), makePage(), makePage()
+  local function show(which)
+    pageV.Visible=(which=="v"); pageA.Visible=(which=="a"); pageS.Visible=(which=="s")
+  end
+  show("v"); tabV.MouseButton1Click:Connect(function() show("v") end)
+  tabA.MouseButton1Click:Connect(function() show("a") end)
+  tabS.MouseButton1Click:Connect(function() show("s") end)
+
+  -- helpers
+  local function slider(parent, y, text, minv, maxv, default, cb, isFloat)
+    local f=Instance.new("Frame"); f.BackgroundTransparency=1; f.Size=UDim2.new(1,0,0,64); f.Position=UDim2.new(0,0,0,y); f.Parent=parent
+    local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Font=Enum.Font.Gotham; l.TextSize=16; l.Text=text
+    l.TextColor3=Color3.fromRGB(210,200,240); l.TextXAlignment=Enum.TextXAlignment.Left; l.Size=UDim2.new(1,-60,0,22); l.Parent=f
+    local val=Instance.new("TextLabel"); val.BackgroundTransparency=1; val.Font=Enum.Font.Gotham; val.TextSize=14; val.TextColor3=Color3.fromRGB(170,150,230)
+    val.TextXAlignment=Enum.TextXAlignment.Right; val.Size=UDim2.new(1,0,0,22); val.Parent=f
+    local bar=Instance.new("Frame"); bar.Size=UDim2.new(1,-10,0,10); bar.Position=UDim2.new(0,5,0,34); bar.BackgroundColor3=Color3.fromRGB(40,34,64); bar.BorderSizePixel=0; bar.Parent=f
+    Instance.new("UICorner",bar).CornerRadius=UDim.new(0,8); local bs=Instance.new("UIStroke",bar); bs.Color=Color3.fromRGB(150,120,230); bs.Transparency=0.35; bs.Thickness=1
+    local fill=Instance.new("Frame"); fill.Size=UDim2.new(0,0,1,0); fill.BackgroundColor3=Color3.fromRGB(190,140,255); fill.BorderSizePixel=0; fill.Parent=bar
+    Instance.new("UICorner",fill).CornerRadius=UDim.new(0,8)
+    local knob=Instance.new("Frame"); knob.Size=UDim2.new(0,16,0,16); knob.Position=UDim2.new(0,0,0.5,-8); knob.BackgroundColor3=Color3.fromRGB(240,220,255); knob.BorderSizePixel=0; knob.Parent=bar
+    Instance.new("UICorner",knob).CornerRadius=UDim.new(1,0)
+    local function setP(p)
+      p=math.clamp(p,0,1)
+      local v=minv+(maxv-minv)*p
+      v=isFloat and tonumber(string.format("%.2f",v)) or math.floor(v+0.5)
+      val.Text=tostring(v)
+      local w=bar.AbsoluteSize.X; fill.Size=UDim2.new(0,math.floor(w*p),1,0); knob.Position=UDim2.new(0,math.floor(w*p)-8,0.5,-8)
+      cb(v); queueSave()
+    end
+    setP((default-minv)/(maxv-minv))
+    local dragging=false
+    local function upd(x) local rel=(x-bar.AbsolutePosition.X)/math.max(1,bar.AbsoluteSize.X); setP(rel) end
+    bar.InputBegan:Connect(function(i) if i.UserInputType.Name=="MouseButton1" or i.UserInputType=="Touch" then dragging=true; upd(i.Position.X) end end)
+    bar.InputEnded:Connect(function(i) if i.UserInputType.Name=="MouseButton1" or i.UserInputType=="Touch" then dragging=false end end)
+    UIS.InputChanged:Connect(function(i) if dragging and (i.UserInputType.Name=="MouseMovement" or i.UserInputType=="Touch") then upd(i.Position.X) end end)
+  end
+  local function toggle(parent,y,text,init,cb)
+    local row=Instance.new("Frame"); row.BackgroundTransparency=1; row.Size=UDim2.new(1,0,0,32); row.Position=UDim2.new(0,0,0,y); row.Parent=parent
+    local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Font=Enum.Font.Gotham; l.TextSize=16; l.Text=text
+    l.TextColor3=Color3.fromRGB(210,200,240); l.TextXAlignment=Enum.TextXAlignment.Left; l.Size=UDim2.new(1,-64,1,0); l.Parent=row
+    local b=Instance.new("TextButton"); b.Text=""; b.AutoButtonColor=false; b.Size=UDim2.new(0,48,0,24); b.Position=UDim2.new(1,-56,0.5,-12)
+    b.BackgroundColor3 = init and Color3.fromRGB(140,110,230) or Color3.fromRGB(60,50,90); b.Parent=row
+    Instance.new("UICorner", b).CornerRadius=UDim.new(1,0)
+    local d=Instance.new("Frame"); d.Size=UDim2.new(0,20,0,20); d.Position=init and UDim2.new(1,-22,0.5,-10) or UDim2.new(0,2,0.5,-10)
+    d.BackgroundColor3=Color3.fromRGB(245,240,255); d.BorderSizePixel=0; d.Parent=b
+    Instance.new("UICorner", d).CornerRadius=UDim.new(1,0)
+    local state=init
+    local function redraw()
+      b.BackgroundColor3 = state and Color3.fromRGB(140,110,230) or Color3.fromRGB(60,50,90)
+      d.Position = state and UDim2.new(1,-22,0.5,-10) or UDim2.new(0,2,0.5,-10)
+    end
+    b.MouseButton1Click:Connect(function() state=not state; redraw(); cb(state); queueSave() end)
+  end
+
+  -- VISUALS
+  slider(pageV, 0,   "Name Größe", 12, 64, S.NameTextSize, function(v) S.NameTextSize=v; refreshESP() end, false)
+  slider(pageV, 70,  "Name Weite", 100, 50000, S.NameMaxDistance, function(v) S.NameMaxDistance=v; refreshESP() end, false)
+  slider(pageV, 140, "Health-Bar Größe", 0.5, 2.0, S.HealthBarScale, function(v) S.HealthBarScale=v; refreshESP() end, true)
+  toggle(pageV, 210, "Health-Bar anzeigen", S.ShowHealthBar, function(v) S.ShowHealthBar=v; refreshESP() end)
+  toggle(pageV, 250, "Team-Check aktiv", S.TeamCheck, function(v) S.TeamCheck=v; refreshESP() end)
+
+  -- Teamfarben (RGB) – Enemy
+  local y0 = 290
+  slider(pageV, y0,   "Enemy R", 0, 255, math.floor(S.EnemyColor.R*255), function(v) S.EnemyColor = Color3.fromRGB(v, S.EnemyColor.G*255, S.EnemyColor.B*255); refreshESP() end, false)
+  slider(pageV, y0+60,"Enemy G", 0, 255, math.floor(S.EnemyColor.G*255), function(v) S.EnemyColor = Color3.fromRGB(S.EnemyColor.R*255, v, S.EnemyColor.B*255); refreshESP() end, false)
+  slider(pageV, y0+120,"Enemy B",0, 255, math.floor(S.EnemyColor.B*255), function(v) S.EnemyColor = Color3.fromRGB(S.EnemyColor.R*255, S.EnemyColor.G*255, v); refreshESP() end, false)
+  -- Ally
+  slider(pageV, y0+180,"Ally R", 0, 255, math.floor(S.AllyColor.R*255), function(v) S.AllyColor = Color3.fromRGB(v, S.AllyColor.G*255, S.AllyColor.B*255); refreshESP() end, false)
+  slider(pageV, y0+240,"Ally G", 0, 255, math.floor(S.AllyColor.G*255), function(v) S.AllyColor = Color3.fromRGB(S.AllyColor.R*255, v, S.AllyColor.B*255); refreshESP() end, false)
+  slider(pageV, y0+300,"Ally B", 0, 255, math.floor(S.AllyColor.B*255), function(v) S.AllyColor = Color3.fromRGB(S.AllyColor.R*255, S.AllyColor.G*255, v); refreshESP() end, false)
+
+  -- Movement / Fly / NoClip
+  toggle(pageV, y0+360, "Fly aktivieren", S.FlyEnabled, function(v) setFly(v) end)
+  slider(pageV, y0+400, "Fly Speed", 20, 200, S.FlySpeed, function(v) S.FlySpeed=v end, false)
+  toggle(pageV, y0+440, "NoClip aktivieren", S.NoClipEnabled, function(v) setNoClip(v) end)
+
+  -- AIM
+  toggle(pageA, 0,   "Aimbot aktiv", S.AimEnabled, function(v) S.AimEnabled=v end)
+  toggle(pageA, 40,  "Soft Aim (smooth)", S.SoftAim, function(v) S.SoftAim=v end)
+  toggle(pageA, 80,  "Silent Aim (API)", S.SilentAim, function(v) S.SilentAim=v end)
+  slider(pageA, 120, "FOV Radius (px)", 40, 400, S.FOV_Radius, function(v) S.FOV_Radius=v; updateFOVSize() end, false)
+  slider(pageA, 190, "Aim Smooth (0-1)", 0.02, 0.9, S.AimSmooth, function(v) S.AimSmooth=v end, true)
+  slider(pageA, 260, "Max Distanz (studs)", 50, 1000, S.AimMaxDistance, function(v) S.AimMaxDistance=v end, false)
+  toggle(pageA, 300, "Head Lock (aus=Body)", (S.AimPartName=="Head"), function(v) S.AimPartName = v and "Head" or "UpperTorso" end)
+  slider(pageA, 360, "Projectile Speed", 50, 1500, S.ProjectileSpeed, function(v) S.ProjectileSpeed=v end, false)
+  toggle(pageA, 420, "Triggerbot aktiv", S.TriggerbotEnabled, function(v) S.TriggerbotEnabled=v end)
+  slider(pageA, 460, "Trigger Delay (s)", 0.00, 0.25, S.TriggerDelay, function(v) S.TriggerDelay=v end, true)
+
+  -- SETTINGS
+  local info = Instance.new("TextLabel"); info.BackgroundTransparency=1; info.Font=Enum.Font.Gotham; info.TextSize=14
+  info.Text = "Auto-Save aktiv (DataStore).  F4: UI • RightShift: ESP\nOptional Hook: _G.KAIYO_OnTrigger(targetPart) für Triggerbot."
+  info.TextColor3=Color3.fromRGB(170,150,230); info.TextXAlignment=Enum.TextXAlignment.Left
+  info.Position=UDim2.new(0,0,0,0); info.Size=UDim2.new(1,0,0,80); info.Parent=pageS
+end
+
+buildUI()
+refreshESP()
+updateFOVSize()
+
+-- UI toggle hotkey
+UIS.InputBegan:Connect(function(i,gp)
+  if gp then return end
+  if i.KeyCode == Enum.KeyCode.F4 then
+    guiVisible = not guiVisible
+    local pg=LP:FindFirstChild("PlayerGui")
+    if pg then local g=pg:FindFirstChild("ESP_UI"); if g then g.Enabled=guiVisible end end
+  end
+end)
